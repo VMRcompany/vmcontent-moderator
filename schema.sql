@@ -1,20 +1,29 @@
 -- VMContent backend schema (Supabase / PostgreSQL).
--- Applied once to a fresh project; safe to re-run thanks to IF NOT EXISTS / OR REPLACE.
+-- One channel per Google account: profiles.id = auth.users.id.
+-- Video files live in Backblaze B2 (pending/... until the bot approves, then public/...).
 
 create extension if not exists pgcrypto;
 
 -- ───────────────────────── tables ─────────────────────────
 
 create table if not exists public.profiles (
-  id          uuid primary key references auth.users(id) on delete cascade,
-  nickname    text unique,
-  avatar_url  text,
-  banned      boolean not null default false,
-  strikes     int     not null default 0,
-  created_at  timestamptz not null default now(),
-  constraint nickname_format check (
-    nickname is null or (char_length(nickname) between 3 and 20
-                         and nickname ~ '^[A-Za-zА-Яа-яЁё0-9_]+$'))
+  id                uuid primary key references auth.users(id) on delete cascade,
+  username          text not null unique,
+  display_name      text not null,
+  verified          boolean not null default false,
+  banned            boolean not null default false,
+  strikes           int     not null default 0,
+  subscribers_count int     not null default 0,
+  videos_count      int     not null default 0,
+  accepted_rules_at timestamptz not null,
+  created_at        timestamptz not null default now(),
+  constraint username_format check (username ~ '^[a-z0-9_]{3,24}$'),
+  constraint display_name_len check (char_length(btrim(display_name)) between 2 and 32)
+);
+create index if not exists profiles_display_name_idx on public.profiles (lower(display_name));
+
+create table if not exists public.reserved_usernames (
+  username text primary key
 );
 
 create table if not exists public.videos (
@@ -25,10 +34,13 @@ create table if not exists public.videos (
   mod_slug       text,
   mod_title      text not null,
   mod_icon       text,
-  description    text not null default '' check (char_length(description) <= 500),
-  video_path     text not null,
-  thumb_path     text,
+  description    text not null default '' check (char_length(description) <= 2000),
+  storage_key    text not null,
+  thumb_key      text,
+  size_bytes     bigint,
   duration_sec   int,
+  width          int,
+  height         int,
   status         text not null default 'pending'
                  check (status in ('pending','approved','rejected','hidden')),
   reject_reason  text,
@@ -40,7 +52,8 @@ create table if not exists public.videos (
 );
 create index if not exists videos_feed_idx   on public.videos(status, created_at desc);
 create index if not exists videos_author_idx on public.videos(author_id, created_at desc);
-create index if not exists videos_mod_idx    on public.videos(mod_id);
+create index if not exists videos_mod_idx    on public.videos(mod_id, created_at desc);
+create index if not exists videos_mod_title_idx on public.videos(lower(mod_title));
 
 create table if not exists public.likes (
   user_id    uuid not null references public.profiles(id) on delete cascade,
@@ -48,6 +61,15 @@ create table if not exists public.likes (
   created_at timestamptz not null default now(),
   primary key (user_id, video_id)
 );
+
+create table if not exists public.subscriptions (
+  subscriber_id uuid not null references public.profiles(id) on delete cascade,
+  channel_id    uuid not null references public.profiles(id) on delete cascade,
+  created_at    timestamptz not null default now(),
+  primary key (subscriber_id, channel_id),
+  constraint no_self_subscribe check (subscriber_id <> channel_id)
+);
+create index if not exists subscriptions_channel_idx on public.subscriptions(channel_id);
 
 create table if not exists public.comments (
   id         uuid primary key default gen_random_uuid(),
@@ -66,25 +88,26 @@ create table if not exists public.reports (
   primary key (user_id, video_id)
 );
 
--- mode: 'any'   — root anywhere inside a word
---       'start' — word starts with the root
---       'exact' — whole word equals the root
+-- Files the bot must delete from B2 (filled when videos/channels are deleted).
+create table if not exists public.storage_trash (
+  key        text primary key,
+  created_at timestamptz not null default now()
+);
+
+-- mode: 'any' — root anywhere in a word, 'start' — word starts with it, 'exact' — whole word
 create table if not exists public.banned_words (
   word   text primary key,
   mode   text not null default 'any' check (mode in ('any','start','exact')),
   reason text not null default 'Нецензурная лексика'
 );
 
--- Words that contain a banned root but are fine ("застрахуй", "мандарин"...).
--- A token is skipped when it starts with any of these.
+-- Words that contain a banned root but are fine. A token is skipped when it starts with one of these.
 create table if not exists public.allowed_words (
   word text primary key
 );
 
 -- ───────────────────────── text filter ─────────────────────────
 
--- Lowercase, map look-alike latin letters and digits to cyrillic, ё→е,
--- drop separators inside a word ("х*й", "х.у.й"), squeeze repeats ("бляяя").
 create or replace function public.vm_normalize_token(t text)
 returns text language sql immutable as $$
   select regexp_replace(
@@ -118,7 +141,7 @@ begin
   return null;
 end $$;
 
--- Returns a human-readable rejection reason, or NULL when the text is clean.
+-- Human-readable rejection reason, or NULL when the text is clean.
 create or replace function public.vm_check_text(t text)
 returns text language plpgsql stable security definer set search_path = public as $$
 declare
@@ -140,7 +163,7 @@ begin
     return 'Контакты и мессенджеры запрещены';
   end if;
 
-  parts := regexp_split_to_array(raw, '\s+');
+  parts := regexp_split_to_array(raw, '[\s_]+');
   foreach p in array parts loop
     if p ~ '[а-яёa-z]\*+[а-яёa-z]' then
       return 'Нецензурная лексика';
@@ -176,11 +199,27 @@ create or replace function public.vm_profiles_guard()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare reason text;
 begin
-  if new.nickname is not null and (tg_op = 'INSERT' or new.nickname is distinct from old.nickname) then
-    reason := public.vm_check_text(new.nickname);
-    if reason is not null then
-      raise exception 'VM_REJECT:%', reason using errcode = 'P0001';
+  new.username := lower(btrim(new.username));
+  new.display_name := btrim(new.display_name);
+  if tg_op = 'INSERT' or new.username is distinct from old.username then
+    if exists (select 1 from public.reserved_usernames r where r.username = new.username) then
+      raise exception 'VM_REJECT:%', 'Этот username зарезервирован' using errcode = 'P0001';
     end if;
+    if exists (select 1 from public.profiles p where p.username = new.username and p.id <> new.id) then
+      raise exception 'VM_REJECT:%', 'Этот username уже занят' using errcode = 'P0001';
+    end if;
+  end if;
+  reason := coalesce(public.vm_check_text(new.username), public.vm_check_text(new.display_name));
+  if reason is not null then
+    raise exception 'VM_REJECT:%', reason using errcode = 'P0001';
+  end if;
+  if tg_op = 'INSERT' then
+    new.verified := false;
+    new.banned := false;
+    new.strikes := 0;
+    new.subscribers_count := 0;
+    new.videos_count := 0;
+    new.created_at := now();
   end if;
   return new;
 end $$;
@@ -193,12 +232,12 @@ returns trigger language plpgsql security definer set search_path = public as $$
 declare reason text;
 begin
   if public.vm_is_banned(new.author_id) then
-    raise exception 'VM_REJECT:%', 'Аккаунт заблокирован за нарушения' using errcode = 'P0001';
+    raise exception 'VM_REJECT:%', 'Канал заблокирован за нарушения' using errcode = 'P0001';
   end if;
-  reason := public.vm_check_text(new.description);
-  if reason is null then
-    reason := public.vm_check_text(new.mod_title);
+  if new.storage_key not like 'pending/' || new.author_id::text || '/%' then
+    raise exception 'VM_REJECT:%', 'Файл загружен неправильно, попробуйте ещё раз' using errcode = 'P0001';
   end if;
+  reason := coalesce(public.vm_check_text(new.description), public.vm_check_text(new.mod_title));
   if reason is not null then
     raise exception 'VM_REJECT:%', reason using errcode = 'P0001';
   end if;
@@ -207,7 +246,7 @@ begin
   new.likes_count := 0;
   new.comments_count := 0;
   new.reports_count := 0;
-  new.thumb_path := null;
+  new.thumb_key := null;
   new.checked_at := null;
   new.created_at := now();
   return new;
@@ -216,12 +255,39 @@ drop trigger if exists videos_guard on public.videos;
 create trigger videos_guard before insert on public.videos
   for each row execute function public.vm_videos_guard();
 
+-- Keeps profiles.videos_count in sync and queues files of deleted videos for removal from B2.
+create or replace function public.vm_videos_after()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if tg_op = 'DELETE' then
+    insert into public.storage_trash(key) values (old.storage_key) on conflict do nothing;
+    if old.thumb_key is not null then
+      insert into public.storage_trash(key) values (old.thumb_key) on conflict do nothing;
+    end if;
+    if old.status = 'approved' then
+      update public.profiles set videos_count = greatest(videos_count - 1, 0) where id = old.author_id;
+    end if;
+    return old;
+  end if;
+  if tg_op = 'UPDATE' and new.status is distinct from old.status then
+    if new.status = 'approved' then
+      update public.profiles set videos_count = videos_count + 1 where id = new.author_id;
+    elsif old.status = 'approved' then
+      update public.profiles set videos_count = greatest(videos_count - 1, 0) where id = new.author_id;
+    end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists videos_after on public.videos;
+create trigger videos_after after update or delete on public.videos
+  for each row execute function public.vm_videos_after();
+
 create or replace function public.vm_comments_guard()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare reason text;
 begin
   if public.vm_is_banned(new.author_id) then
-    raise exception 'VM_REJECT:%', 'Аккаунт заблокирован за нарушения' using errcode = 'P0001';
+    raise exception 'VM_REJECT:%', 'Канал заблокирован за нарушения' using errcode = 'P0001';
   end if;
   reason := public.vm_check_text(new.body);
   if reason is not null then
@@ -249,6 +315,12 @@ begin
     else
       update public.videos set comments_count = greatest(comments_count - 1, 0) where id = old.video_id;
     end if;
+  elsif tg_table_name = 'subscriptions' then
+    if tg_op = 'INSERT' then
+      update public.profiles set subscribers_count = subscribers_count + 1 where id = new.channel_id;
+    else
+      update public.profiles set subscribers_count = greatest(subscribers_count - 1, 0) where id = old.channel_id;
+    end if;
   elsif tg_table_name = 'reports' and tg_op = 'INSERT' then
     -- 5 reports hide the video until it is reviewed by hand
     update public.videos
@@ -264,22 +336,44 @@ create trigger likes_counter after insert or delete on public.likes
 drop trigger if exists comments_counter on public.comments;
 create trigger comments_counter after insert or delete on public.comments
   for each row execute function public.vm_counters();
+drop trigger if exists subscriptions_counter on public.subscriptions;
+create trigger subscriptions_counter after insert or delete on public.subscriptions
+  for each row execute function public.vm_counters();
 drop trigger if exists reports_counter on public.reports;
 create trigger reports_counter after insert on public.reports
   for each row execute function public.vm_counters();
 
 -- ───────────────────────── RPC ─────────────────────────
 
-create or replace function public.delete_my_account()
-returns void language plpgsql security definer set search_path = public, auth as $$
+-- NULL = free, otherwise the reason it can't be used.
+create or replace function public.vm_username_problem(name text)
+returns text language plpgsql stable security definer set search_path = public as $$
+declare n text := lower(btrim(coalesce(name, '')));
+begin
+  if n !~ '^[a-z0-9_]{3,24}$' then
+    return '3–24 символа: латинские буквы, цифры и _';
+  end if;
+  if exists (select 1 from public.reserved_usernames r where r.username = n) then
+    return 'Этот username зарезервирован';
+  end if;
+  if exists (select 1 from public.profiles p where p.username = n and p.id <> coalesce(auth.uid(), '00000000-0000-0000-0000-000000000000'::uuid)) then
+    return 'Этот username уже занят';
+  end if;
+  return public.vm_check_text(n);
+end $$;
+
+-- Deletes the caller's channel with all videos, likes, comments and subscriptions.
+-- The Google account stays; a new channel can be created later.
+create or replace function public.delete_my_channel()
+returns void language plpgsql security definer set search_path = public as $$
 begin
   if auth.uid() is null then
     raise exception 'not signed in';
   end if;
-  delete from auth.users where id = auth.uid();
+  delete from public.profiles where id = auth.uid();
 end $$;
 
--- Used by the moderation bot after a rejection: 3 strikes ban the author.
+-- Used by the moderation bot after a rejection: 3 strikes ban the channel.
 create or replace function public.vm_add_strike(uid uuid)
 returns void language sql security definer set search_path = public as $$
   update public.profiles
@@ -289,19 +383,23 @@ returns void language sql security definer set search_path = public as $$
 $$;
 
 revoke all on function public.vm_add_strike(uuid) from public, anon, authenticated;
-revoke all on function public.delete_my_account() from public, anon;
-grant execute on function public.delete_my_account() to authenticated;
+revoke all on function public.delete_my_channel() from public, anon;
+grant execute on function public.delete_my_channel() to authenticated;
 grant execute on function public.vm_check_text(text) to anon, authenticated;
+grant execute on function public.vm_username_problem(text) to anon, authenticated;
 
 -- ───────────────────────── RLS ─────────────────────────
 
-alter table public.profiles      enable row level security;
-alter table public.videos        enable row level security;
-alter table public.likes         enable row level security;
-alter table public.comments      enable row level security;
-alter table public.reports       enable row level security;
-alter table public.banned_words  enable row level security;
-alter table public.allowed_words enable row level security;
+alter table public.profiles           enable row level security;
+alter table public.reserved_usernames enable row level security;
+alter table public.videos             enable row level security;
+alter table public.likes              enable row level security;
+alter table public.subscriptions      enable row level security;
+alter table public.comments           enable row level security;
+alter table public.reports            enable row level security;
+alter table public.storage_trash      enable row level security;
+alter table public.banned_words       enable row level security;
+alter table public.allowed_words      enable row level security;
 
 drop policy if exists profiles_read   on public.profiles;
 drop policy if exists profiles_insert on public.profiles;
@@ -311,10 +409,9 @@ create policy profiles_insert on public.profiles for insert to authenticated
   with check (id = auth.uid());
 create policy profiles_update on public.profiles for update to authenticated
   using (id = auth.uid()) with check (id = auth.uid());
-revoke update on public.profiles from authenticated, anon;
-grant  update (nickname, avatar_url) on public.profiles to authenticated;
-revoke insert on public.profiles from authenticated, anon;
-grant  insert (id, nickname, avatar_url) on public.profiles to authenticated;
+revoke insert, update on public.profiles from authenticated, anon;
+grant  insert (id, username, display_name, accepted_rules_at) on public.profiles to authenticated;
+grant  update (username, display_name) on public.profiles to authenticated;
 
 drop policy if exists videos_read   on public.videos;
 drop policy if exists videos_insert on public.videos;
@@ -330,11 +427,20 @@ revoke update on public.videos from authenticated, anon;
 drop policy if exists likes_read   on public.likes;
 drop policy if exists likes_insert on public.likes;
 drop policy if exists likes_delete on public.likes;
-create policy likes_read   on public.likes for select using (true);
+create policy likes_read   on public.likes for select to authenticated using (user_id = auth.uid());
 create policy likes_insert on public.likes for insert to authenticated
   with check (user_id = auth.uid());
 create policy likes_delete on public.likes for delete to authenticated
   using (user_id = auth.uid());
+
+drop policy if exists subs_read   on public.subscriptions;
+drop policy if exists subs_insert on public.subscriptions;
+drop policy if exists subs_delete on public.subscriptions;
+create policy subs_read   on public.subscriptions for select to authenticated using (subscriber_id = auth.uid());
+create policy subs_insert on public.subscriptions for insert to authenticated
+  with check (subscriber_id = auth.uid());
+create policy subs_delete on public.subscriptions for delete to authenticated
+  using (subscriber_id = auth.uid());
 
 drop policy if exists comments_read   on public.comments;
 drop policy if exists comments_insert on public.comments;
@@ -352,27 +458,10 @@ drop policy if exists reports_insert on public.reports;
 create policy reports_insert on public.reports for insert to authenticated
   with check (user_id = auth.uid());
 
--- banned_words / allowed_words: no policies → only the service role (bot) can read them.
+-- reserved_usernames, storage_trash, banned_words, allowed_words: no policies → service role only.
 
--- ───────────────────────── storage ─────────────────────────
-
-insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values ('videos', 'videos', true, 52428800,
-        array['video/mp4','video/quicktime','video/webm','video/3gpp'])
-on conflict (id) do update
-  set public = excluded.public,
-      file_size_limit = excluded.file_size_limit,
-      allowed_mime_types = excluded.allowed_mime_types;
-
-insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values ('thumbs', 'thumbs', true, 2097152, array['image/jpeg','image/png','image/webp'])
-on conflict (id) do nothing;
-
-drop policy if exists vm_videos_upload on storage.objects;
-drop policy if exists vm_videos_delete on storage.objects;
-create policy vm_videos_upload on storage.objects for insert to authenticated
-  with check (bucket_id = 'videos'
-              and (storage.foldername(name))[1] = auth.uid()::text
-              and not public.vm_is_banned(auth.uid()));
-create policy vm_videos_delete on storage.objects for delete to authenticated
-  using (bucket_id = 'videos' and (storage.foldername(name))[1] = auth.uid()::text);
+insert into public.reserved_usernames (username) values
+  ('admin'), ('administrator'), ('moderator'), ('support'), ('vmcraft'), ('vmcontent'),
+  ('official'), ('vmcraft_support'), ('vmcraft_team'), ('vmcraftofficial'), ('vmcraft_admin'),
+  ('root'), ('system'), ('null'), ('undefined')
+on conflict do nothing;

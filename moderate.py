@@ -1,11 +1,12 @@
 """VMContent moderation bot.
 
 Runs on a schedule (GitHub Actions). For every video with status 'pending':
-  1. downloads it from Supabase Storage,
+  1. downloads it from Backblaze B2 (pending/...),
   2. extracts audio and transcribes it offline with Vosk,
   3. checks the transcript against the same banned_words / allowed_words tables
-     the database uses for comments and descriptions,
-  4. approves it (and uploads a thumbnail) or rejects it with a reason and a timestamp.
+     the database uses for comments, channel names and descriptions,
+  4. approves it (moves it to public/, makes a thumbnail) or rejects it with a reason and a timestamp.
+Also deletes files of removed videos/channels (storage_trash) from B2.
 
 No paid AI is involved: only a keyword list and an offline speech recogniser.
 """
@@ -18,36 +19,47 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
-import urllib.parse
 import urllib.request
 import wave
 
 URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
+B2_KEY_ID = os.environ.get("B2_KEY_ID", "")
+B2_APP_KEY = os.environ.get("B2_APP_KEY", "")
+B2_BUCKET = os.environ.get("B2_BUCKET", "")
+B2_REGION = os.environ.get("B2_REGION", "")
 MODEL_DIR = os.environ.get("VOSK_MODEL", "model")
-MAX_DURATION_SEC = 62
-BATCH = 15
+MAX_DURATION_SEC = 30 * 60
+BATCH = 10
 
 TRANSLATE = str.maketrans("aeopcyxkmtbhё03@$6", "аеорсухкмтвнеозасб")
 
 
-def api(method, path, body=None, headers=None, raw=False):
+def api(method, path, body=None, headers=None):
     h = {"apikey": KEY, "Authorization": "Bearer " + KEY}
     data = None
     if body is not None:
-        if isinstance(body, (bytes, bytearray)):
-            data = bytes(body)
-        else:
-            data = json.dumps(body).encode("utf-8")
-            h["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+        h["Content-Type"] = "application/json"
     if headers:
         h.update(headers)
     req = urllib.request.Request(URL + path, data=data, headers=h, method=method)
     with urllib.request.urlopen(req, timeout=180) as resp:
         content = resp.read()
-    if raw:
-        return content
     return json.loads(content) if content else None
+
+
+def s3():
+    import boto3
+    from botocore.config import Config
+    return boto3.client(
+        "s3",
+        endpoint_url="https://s3.%s.backblazeb2.com" % B2_REGION,
+        aws_access_key_id=B2_KEY_ID,
+        aws_secret_access_key=B2_APP_KEY,
+        region_name=B2_REGION,
+        config=Config(signature_version="s3v4", retries={"max_attempts": 5}),
+    )
 
 
 def normalize(token):
@@ -93,9 +105,18 @@ def probe(path):
     info = json.loads(res.stdout or "{}")
     streams = info.get("streams", [])
     duration = float(info.get("format", {}).get("duration") or 0)
-    has_video = any(s.get("codec_type") == "video" for s in streams)
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
-    return duration, has_video, has_audio
+    width = height = 0
+    if video:
+        width, height = int(video.get("width") or 0), int(video.get("height") or 0)
+        rotate = str((video.get("tags") or {}).get("rotate", "0"))
+        for side in video.get("side_data_list") or []:
+            if "rotation" in side:
+                rotate = str(abs(int(side["rotation"])))
+        if rotate in ("90", "270"):
+            width, height = height, width
+    return duration, video is not None, has_audio, width, height
 
 
 def transcribe(model, video_path, workdir):
@@ -123,7 +144,7 @@ def make_thumb(video_path, duration, workdir):
     thumb = os.path.join(workdir, "thumb.jpg")
     at = "%.2f" % min(1.0, max(duration / 2, 0))
     res = run(["ffmpeg", "-y", "-loglevel", "error", "-ss", at, "-i", video_path,
-               "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "5", thumb])
+               "-frames:v", "1", "-vf", "scale='min(540,iw)':-2", "-q:v", "4", thumb])
     if res.returncode != 0 or not os.path.exists(thumb):
         return None
     return thumb
@@ -131,6 +152,8 @@ def make_thumb(video_path, duration, workdir):
 
 def fmt_time(sec):
     sec = int(sec)
+    if sec >= 3600:
+        return "%d:%02d:%02d" % (sec // 3600, sec // 60 % 60, sec % 60)
     return "%d:%02d" % (sec // 60, sec % 60)
 
 
@@ -138,18 +161,14 @@ def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def storage_path(bucket, name):
-    return "/storage/v1/object/%s/%s" % (bucket, urllib.parse.quote(name))
-
-
-def reject(video, reason):
+def reject(client, video, reason):
     print("  REJECT:", reason)
     api("PATCH", "/rest/v1/videos?id=eq." + video["id"],
         {"status": "rejected", "reject_reason": reason, "checked_at": now_iso()},
         headers={"Prefer": "return=minimal"})
     try:
-        api("DELETE", storage_path("videos", video["video_path"]))
-    except urllib.error.HTTPError as e:
+        client.delete_object(Bucket=B2_BUCKET, Key=video["storage_key"])
+    except Exception as e:
         print("  could not delete file:", e)
     try:
         api("POST", "/rest/v1/rpc/vm_add_strike", {"uid": video["author_id"]})
@@ -157,58 +176,78 @@ def reject(video, reason):
         print("  could not add strike:", e)
 
 
-def approve(video, duration, thumb):
-    patch = {"status": "approved", "reject_reason": None,
-             "duration_sec": int(round(duration)), "checked_at": now_iso()}
+def approve(client, video, info, thumb):
+    duration, _, _, width, height = info
+    pending_key = video["storage_key"]
+    public_key = "public/videos/" + pending_key[len("pending/"):]
+    client.copy_object(Bucket=B2_BUCKET, Key=public_key,
+                       CopySource={"Bucket": B2_BUCKET, "Key": pending_key})
+    patch = {"status": "approved", "reject_reason": None, "storage_key": public_key,
+             "duration_sec": int(round(duration)), "width": width, "height": height,
+             "checked_at": now_iso()}
     if thumb:
-        name = video["id"] + ".jpg"
-        with open(thumb, "rb") as f:
-            api("POST", storage_path("thumbs", name), f.read(),
-                headers={"Content-Type": "image/jpeg", "x-upsert": "true"})
-        patch["thumb_path"] = name
-    api("PATCH", "/rest/v1/videos?id=eq." + video["id"], patch,
-        headers={"Prefer": "return=minimal"})
+        thumb_key = "public/thumbs/%s.jpg" % video["id"]
+        client.upload_file(thumb, B2_BUCKET, thumb_key, ExtraArgs={"ContentType": "image/jpeg"})
+        patch["thumb_key"] = thumb_key
+    api("PATCH", "/rest/v1/videos?id=eq." + video["id"], patch, headers={"Prefer": "return=minimal"})
+    client.delete_object(Bucket=B2_BUCKET, Key=pending_key)
     print("  APPROVED")
 
 
 def fetch_pending():
-    return api("GET", "/rest/v1/videos?select=id,author_id,video_path,description"
+    return api("GET", "/rest/v1/videos?select=id,author_id,storage_key,description"
                       "&status=eq.pending&order=created_at.asc&limit=%d" % BATCH)
 
 
-def moderate_one(model, word_filter, video):
+def fetch_trash():
+    return api("GET", "/rest/v1/storage_trash?select=key&limit=500")
+
+
+def empty_trash(client):
+    for row in fetch_trash():
+        key = row["key"]
+        try:
+            client.delete_object(Bucket=B2_BUCKET, Key=key)
+        except Exception as e:
+            print("trash delete failed:", key, e)
+            continue
+        api("DELETE", "/rest/v1/storage_trash?key=eq." + urllib.request.quote(key, safe=""),
+            headers={"Prefer": "return=minimal"})
+        print("trash removed:", key)
+
+
+def moderate_one(client, model, word_filter, video):
     print("video", video["id"])
-    if not video["video_path"].startswith(video["author_id"] + "/"):
-        reject(video, "Файл загружен неправильно, попробуйте ещё раз")
+    if not video["storage_key"].startswith("pending/" + video["author_id"] + "/"):
+        reject(client, video, "Файл загружен неправильно, попробуйте ещё раз")
         return
     with tempfile.TemporaryDirectory() as workdir:
         local = os.path.join(workdir, "video")
         try:
-            with open(local, "wb") as f:
-                f.write(api("GET", storage_path("videos", video["video_path"]), raw=True))
-        except urllib.error.HTTPError as e:
+            client.download_file(B2_BUCKET, video["storage_key"], local)
+        except Exception as e:
             print("  download failed:", e)
-            if e.code in (400, 404):
-                reject(video, "Видео не найдено на сервере, загрузите его ещё раз")
+            if "404" in str(e) or "Not Found" in str(e):
+                reject(client, video, "Видео не загрузилось до конца, отправьте его ещё раз")
             return
 
         info = probe(local)
         if info is None or not info[1]:
-            reject(video, "Файл не похож на видео")
+            reject(client, video, "Файл не похож на видео")
             return
-        duration, _, has_audio = info
+        duration, _, has_audio, _, _ = info
         if duration > MAX_DURATION_SEC:
-            reject(video, "Видео длиннее 60 секунд")
+            reject(client, video, "Видео длиннее 30 минут")
             return
 
         if has_audio:
             for w in transcribe(model, local, workdir):
                 reason = word_filter.reason(w.get("word", ""))
                 if reason:
-                    reject(video, "%s в речи на %s" % (reason, fmt_time(w.get("start", 0))))
+                    reject(client, video, "%s в речи на %s" % (reason, fmt_time(w.get("start", 0))))
                     return
 
-        approve(video, duration, make_thumb(local, duration, workdir))
+        approve(client, video, info, make_thumb(local, duration, workdir))
 
 
 def main():
@@ -217,15 +256,20 @@ def main():
         return 1
 
     pending = fetch_pending()
+    trash = fetch_trash()
     if "--check" in sys.argv:
+        work = 1 if (pending or trash) else 0
         out = os.environ.get("GITHUB_OUTPUT")
-        line = "pending=%d\n" % len(pending)
+        line = "pending=%d\n" % (len(pending) + len(trash))
         if out:
             with open(out, "a") as f:
                 f.write(line)
-        print(line.strip())
+        print(line.strip(), "work" if work else "idle")
         return 0
 
+    client = s3()
+    if trash:
+        empty_trash(client)
     if not pending:
         print("nothing to moderate")
         return 0
@@ -240,7 +284,7 @@ def main():
         for video in pending:
             seen.add(video["id"])
             try:
-                moderate_one(model, word_filter, video)
+                moderate_one(client, model, word_filter, video)
             except Exception as e:  # keep going with the rest of the queue
                 print("  error:", repr(e))
         pending = [v for v in fetch_pending() if v["id"] not in seen]
