@@ -12,6 +12,7 @@ Also deletes files of removed videos/channels (storage_trash) from B2.
 No paid AI is involved: only a keyword list and an offline speech recogniser.
 """
 
+import concurrent.futures
 import datetime
 import json
 import os
@@ -33,8 +34,9 @@ B2_REGION = os.environ.get("B2_REGION", "")
 MODEL_DIR = os.environ.get("VOSK_MODEL", "model")
 MAX_DURATION_SEC = 270
 SHORT_SIDE = 480
-VIDEO_KBPS = 900
+VIDEO_KBPS = 1500
 BATCH = 10
+WORKERS = 4  # GitHub runners have 4 CPU cores
 
 TRANSLATE = str.maketrans("aeopcyxkmtbhё03@$6", "аеорсухкмтвнеозасб")
 
@@ -178,7 +180,7 @@ def transcode(src, start, end, workdir):
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.3f" % start, "-i", src,
            "-t", "%.3f" % (end - start), "-map", "0:v:0", "-map", "0:a:0?",
            "-vf", scale, "-fpsmax", "30",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-profile:v", "main", "-pix_fmt", "yuv420p",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "main", "-pix_fmt", "yuv420p",
            "-maxrate", "%dk" % VIDEO_KBPS, "-bufsize", "%dk" % (VIDEO_KBPS * 2),
            "-c:a", "aac", "-b:a", "96k", "-ac", "2",
            "-movflags", "+faststart", out]
@@ -388,26 +390,38 @@ def loop(seconds):
     deadline = time.time() + seconds
     word_filter, filter_loaded = None, 0
     failures = {}
+    running = {}
     last_cleanup = 0
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS)
+
+    def work(video, words):
+        try:
+            moderate_one(client, model, words, video)
+        except Exception as e:
+            failures[video["id"]] = failures.get(video["id"], 0) + 1
+            print("  error:", video["id"], repr(e))
+
     while time.time() < deadline:
         try:
+            for vid in [v for v, f in running.items() if f.done()]:
+                del running[vid]
             if time.time() - filter_loaded > 600:
                 word_filter, filter_loaded = WordFilter(), time.time()
             if time.time() - last_cleanup > 600:
                 last_cleanup = time.time()
                 empty_trash(client)
                 clean_avatars(client)
-            for video in fetch_pending():
-                if failures.get(video["id"], 0) >= 3:
-                    continue
-                try:
-                    moderate_one(client, model, word_filter, video)
-                except Exception as e:
-                    failures[video["id"]] = failures.get(video["id"], 0) + 1
-                    print("  error:", repr(e))
+            if len(running) < WORKERS:
+                for video in fetch_pending():
+                    if len(running) >= WORKERS:
+                        break
+                    if video["id"] in running or failures.get(video["id"], 0) >= 3:
+                        continue
+                    running[video["id"]] = pool.submit(work, video, word_filter)
         except Exception as e:  # network hiccup: wait and poll again
             print("poll error:", repr(e))
-        time.sleep(10)
+        time.sleep(5)
+    pool.shutdown(wait=True)
     return 0
 
 
