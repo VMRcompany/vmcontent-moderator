@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import wave
@@ -330,6 +331,9 @@ def main():
         print(line.strip(), "work" if work else "idle")
         return 0
 
+    if "--loop" in sys.argv:
+        return loop(int(sys.argv[sys.argv.index("--loop") + 1]))
+
     client = s3()
     if trash:
         empty_trash(client)
@@ -351,6 +355,59 @@ def main():
             except Exception as e:  # keep going with the rest of the queue
                 print("  error:", repr(e))
         pending = [v for v in fetch_pending() if v["id"] not in seen]
+    return 0
+
+
+AVATAR_MAX = 1024 * 1024
+
+
+def clean_avatars(client):
+    """Logos are uploaded straight to B2 by presigned links, so oversized or non-image files are removed here."""
+    token = None
+    while True:
+        kwargs = {"Bucket": B2_BUCKET, "Prefix": "public/avatars/"}
+        if token:
+            kwargs["ContinuationToken"] = token
+        page = client.list_objects_v2(**kwargs)
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if obj["Size"] > AVATAR_MAX or not key.lower().endswith((".jpg", ".png", ".webp")):
+                client.delete_object(Bucket=B2_BUCKET, Key=key)
+                print("bad avatar removed:", key, obj["Size"])
+        if not page.get("IsTruncated"):
+            return
+        token = page.get("NextContinuationToken")
+
+
+def loop(seconds):
+    """Keeps watching the queue so a new review is checked within seconds, not on the next cron tick."""
+    from vosk import Model, SetLogLevel
+    SetLogLevel(-1)
+    client = s3()
+    model = Model(MODEL_DIR)
+    deadline = time.time() + seconds
+    word_filter, filter_loaded = None, 0
+    failures = {}
+    last_cleanup = 0
+    while time.time() < deadline:
+        try:
+            if time.time() - filter_loaded > 600:
+                word_filter, filter_loaded = WordFilter(), time.time()
+            if time.time() - last_cleanup > 600:
+                last_cleanup = time.time()
+                empty_trash(client)
+                clean_avatars(client)
+            for video in fetch_pending():
+                if failures.get(video["id"], 0) >= 3:
+                    continue
+                try:
+                    moderate_one(client, model, word_filter, video)
+                except Exception as e:
+                    failures[video["id"]] = failures.get(video["id"], 0) + 1
+                    print("  error:", repr(e))
+        except Exception as e:  # network hiccup: wait and poll again
+            print("poll error:", repr(e))
+        time.sleep(10)
     return 0
 
 
