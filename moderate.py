@@ -2,7 +2,8 @@
 
 Runs on a schedule (GitHub Actions). For every video with status 'pending':
   1. downloads it from Backblaze B2 (pending/...),
-  2. extracts audio and transcribes it offline with Vosk,
+  2. cuts the part chosen by the author (at most 4:30) and re-encodes it to 480p H.264
+     (about 20-30 MB for 4:30), then transcribes the audio offline with Vosk,
   3. checks the transcript against the same banned_words / allowed_words tables
      the database uses for comments, channel names and descriptions,
   4. approves it (moves it to public/, makes a thumbnail) or rejects it with a reason and a timestamp.
@@ -29,14 +30,18 @@ B2_APP_KEY = os.environ.get("B2_APP_KEY", "")
 B2_BUCKET = os.environ.get("B2_BUCKET", "")
 B2_REGION = os.environ.get("B2_REGION", "")
 MODEL_DIR = os.environ.get("VOSK_MODEL", "model")
-MAX_DURATION_SEC = 30 * 60
+MAX_DURATION_SEC = 270
+SHORT_SIDE = 480
+VIDEO_KBPS = 900
 BATCH = 10
 
 TRANSLATE = str.maketrans("aeopcyxkmtbhё03@$6", "аеорсухкмтвнеозасб")
 
 
 def api(method, path, body=None, headers=None):
-    h = {"apikey": KEY, "Authorization": "Bearer " + KEY}
+    h = {"apikey": KEY}
+    if KEY.startswith("eyJ"):  # legacy JWT service key; new sb_secret_ keys go only in apikey
+        h["Authorization"] = "Bearer " + KEY
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -140,6 +145,49 @@ def transcribe(model, video_path, workdir):
     return words
 
 
+def already_small(path, duration):
+    """True for files the app has already compressed: H.264, short side <= 480, ~1 Mbit/s, <= 30 fps."""
+    res = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path])
+    if res.returncode != 0:
+        return False
+    info = json.loads(res.stdout or "{}")
+    streams = info.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    if not video or video.get("codec_name") != "h264" or any(a.get("codec_name") != "aac" for a in audio):
+        return False
+    w, h = int(video.get("width") or 0), int(video.get("height") or 0)
+    num, _, den = str(video.get("avg_frame_rate") or "0/1").partition("/")
+    fps = float(num or 0) / float(den or 1) if float(den or 1) else 0
+    kbps = os.path.getsize(path) * 8 / 1000 / max(duration, 1)
+    return 0 < min(w, h) <= SHORT_SIDE and fps <= 31 and kbps <= (VIDEO_KBPS + 400) * 1.2
+
+
+def remux(src, workdir):
+    out = os.path.join(workdir, "out.mp4")
+    res = run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-map", "0:v:0", "-map", "0:a:0?",
+               "-c", "copy", "-movflags", "+faststart", out])
+    return out if res.returncode == 0 and os.path.exists(out) else None
+
+
+def transcode(src, start, end, workdir):
+    """Cuts [start, end) and re-encodes to H.264 with the short side at most 480 px, 30 fps."""
+    out = os.path.join(workdir, "out.mp4")
+    scale = "scale='if(gt(iw,ih),-2,min(%d,iw))':'if(gt(iw,ih),min(%d,ih),-2)'" % (SHORT_SIDE, SHORT_SIDE)
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.3f" % start, "-i", src,
+           "-t", "%.3f" % (end - start), "-map", "0:v:0", "-map", "0:a:0?",
+           "-vf", scale, "-fpsmax", "30",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-profile:v", "main", "-pix_fmt", "yuv420p",
+           "-maxrate", "%dk" % VIDEO_KBPS, "-bufsize", "%dk" % (VIDEO_KBPS * 2),
+           "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+           "-movflags", "+faststart", out]
+    res = run(cmd)
+    if res.returncode != 0 or not os.path.exists(out):
+        print("  ffmpeg:", res.stderr[-500:])
+        return None
+    return out
+
+
 def make_thumb(video_path, duration, workdir):
     thumb = os.path.join(workdir, "thumb.jpg")
     at = "%.2f" % min(1.0, max(duration / 2, 0))
@@ -176,14 +224,14 @@ def reject(client, video, reason):
         print("  could not add strike:", e)
 
 
-def approve(client, video, info, thumb):
+def approve(client, video, path, info, thumb):
     duration, _, _, width, height = info
     pending_key = video["storage_key"]
-    public_key = "public/videos/" + pending_key[len("pending/"):]
-    client.copy_object(Bucket=B2_BUCKET, Key=public_key,
-                       CopySource={"Bucket": B2_BUCKET, "Key": pending_key})
+    public_key = "public/videos/%s/%s.mp4" % (video["author_id"], video["id"])
+    client.upload_file(path, B2_BUCKET, public_key, ExtraArgs={"ContentType": "video/mp4"})
     patch = {"status": "approved", "reject_reason": None, "storage_key": public_key,
-             "duration_sec": int(round(duration)), "width": width, "height": height,
+             "size_bytes": os.path.getsize(path),
+             "duration_sec": min(MAX_DURATION_SEC, int(round(duration))), "width": width, "height": height,
              "checked_at": now_iso()}
     if thumb:
         thumb_key = "public/thumbs/%s.jpg" % video["id"]
@@ -195,7 +243,7 @@ def approve(client, video, info, thumb):
 
 
 def fetch_pending():
-    return api("GET", "/rest/v1/videos?select=id,author_id,storage_key,description"
+    return api("GET", "/rest/v1/videos?select=id,author_id,storage_key,description,trim_start,trim_end"
                       "&status=eq.pending&order=created_at.asc&limit=%d" % BATCH)
 
 
@@ -235,19 +283,34 @@ def moderate_one(client, model, word_filter, video):
         if info is None or not info[1]:
             reject(client, video, "Файл не похож на видео")
             return
-        duration, _, has_audio, _, _ = info
-        if duration > MAX_DURATION_SEC:
-            reject(client, video, "Видео длиннее 30 минут")
+        start = max(0.0, float(video.get("trim_start") or 0))
+        end = float(video.get("trim_end") or info[0])
+        end = min(end, info[0], start + MAX_DURATION_SEC)
+        if end - start < 1:
+            reject(client, video, "Выбранный кусок видео слишком короткий")
             return
 
+        whole = start == 0 and end >= info[0] - 0.5
+        out = None
+        if whole and already_small(local, info[0]):
+            out = remux(local, workdir)
+        if out is None:
+            out = transcode(local, start, end, workdir)
+        os.remove(local)
+        info = probe(out) if out else None
+        if info is None or not info[1]:
+            reject(client, video, "Не удалось обработать видео, попробуйте другой файл")
+            return
+        duration, _, has_audio, _, _ = info
+
         if has_audio:
-            for w in transcribe(model, local, workdir):
+            for w in transcribe(model, out, workdir):
                 reason = word_filter.reason(w.get("word", ""))
                 if reason:
                     reject(client, video, "%s в речи на %s" % (reason, fmt_time(w.get("start", 0))))
                     return
 
-        approve(client, video, info, make_thumb(local, duration, workdir))
+        approve(client, video, out, info, make_thumb(out, duration, workdir))
 
 
 def main():
