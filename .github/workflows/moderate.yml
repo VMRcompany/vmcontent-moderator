@@ -1,0 +1,54 @@
+name: VMContent moderation
+
+# One run keeps watching the queue for ~5h45m, the next scheduled run waits in the
+# concurrency queue and takes over, so a new review is checked within seconds.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: moderation
+  cancel-in-progress: false
+
+jobs:
+  moderate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+      B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      B2_APP_KEY: ${{ secrets.B2_APP_KEY }}
+      B2_BUCKET: ${{ secrets.B2_BUCKET }}
+      B2_REGION: ${{ secrets.B2_REGION }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install ffmpeg
+        run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
+      - name: Cache speech model
+        uses: actions/cache@v4
+        with:
+          path: model
+          key: vosk-model-small-ru-0.22
+
+      - name: Download speech model
+        run: |
+          if [ ! -d model ]; then
+            curl -sSL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+            unzip -q model.zip
+            mv vosk-model-small-ru-0.22 model
+            rm model.zip
+          fi
+
+      - name: Moderate
+        run: |
+          pip install -q -r requirements.txt
+          python -u moderate.py --loop 20700
