@@ -34,7 +34,7 @@ B2_REGION = os.environ.get("B2_REGION", "")
 MODEL_DIR = os.environ.get("VOSK_MODEL", "model")
 MAX_DURATION_SEC = 270
 SHORT_SIDE = 480
-VIDEO_KBPS = 1500
+VIDEO_KBPS = 600  # Russian mobile networks often give only ~0.5 Mbit/s without VPN
 BATCH = 10
 WORKERS = 4  # GitHub runners have 4 CPU cores
 
@@ -163,7 +163,7 @@ def already_small(path, duration):
     num, _, den = str(video.get("avg_frame_rate") or "0/1").partition("/")
     fps = float(num or 0) / float(den or 1) if float(den or 1) else 0
     kbps = os.path.getsize(path) * 8 / 1000 / max(duration, 1)
-    return 0 < min(w, h) <= SHORT_SIDE and fps <= 31 and kbps <= (VIDEO_KBPS + 400) * 1.2
+    return 0 < min(w, h) <= SHORT_SIDE and fps <= 31 and kbps <= (VIDEO_KBPS + 64) * 1.2
 
 
 def remux(src, workdir):
@@ -180,9 +180,9 @@ def transcode(src, start, end, workdir):
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-ss", "%.3f" % start, "-i", src,
            "-t", "%.3f" % (end - start), "-map", "0:v:0", "-map", "0:a:0?",
            "-vf", scale, "-fpsmax", "30",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "main", "-pix_fmt", "yuv420p",
+           "-c:v", "libx264", "-preset", "medium", "-crf", "26", "-profile:v", "main", "-pix_fmt", "yuv420p",
            "-maxrate", "%dk" % VIDEO_KBPS, "-bufsize", "%dk" % (VIDEO_KBPS * 2),
-           "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+           "-c:a", "aac", "-b:a", "64k", "-ac", "2",
            "-movflags", "+faststart", out]
     res = run(cmd)
     if res.returncode != 0 or not os.path.exists(out):
