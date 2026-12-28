@@ -1,11 +1,15 @@
 name: VMContent moderation
 
-# One run keeps watching the queue for ~5h45m, the next scheduled run waits in the
-# concurrency queue and takes over, so a new review is checked within seconds.
+# One run watches the queue. When it ends, it starts the next run itself,
+# so moderation does not wait for the next clock tick. The schedule is only a backup.
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
 
 concurrency:
   group: moderation
@@ -52,3 +56,11 @@ jobs:
         run: |
           pip install -q -r requirements.txt
           python -u moderate.py --loop 20700
+
+      - name: Start the next watch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 15
+          gh workflow run moderate.yml --ref "${GITHUB_REF_NAME}"
